@@ -1,0 +1,444 @@
+--- a/machine.py
++++ b/machine.py
+@@ -6,6 +6,7 @@
+ """
+ import datetime as dt
+ import hashlib
++import os
+ 
+ # Each experiment changes one thing. Small mutations, keep or discard.
+ FLAGS = dict(
+@@ -18,7 +19,12 @@
+     record_strays=True,          # every supplier mail lands somewhere, even without a deal
+ )
+ LEAD_DAYS = 90
++DUP_DAYS = 7          # same mail within a week = a duplicate (owner question)
++CHECKPOINT_EVERY = int(os.environ.get("ACSW_CHECKPOINT_EVERY", "64"))   # events between checkpoints
+ EXT = "x-acsw:"
++ANSWERS = {"supplier_quote": ("supplier", "quote_request"), "customer_po": ("customer", "quote"),
++           "order_accepted": ("supplier", "supplier_po"), "keys": ("supplier", "supplier_po"),
++           "delivery_confirmed": ("customer", "delivery"), "notice_ack": ("supplier", "notice")}
+ ACSW = {"name": "Academic Software", "regid": "academicsoftware.example", "role": "entCreator"}
+ 
+ 
+@@ -29,11 +35,63 @@
+ class Machine:
+     def __init__(self, api):
+         self.api = api
+-        self.deals = {}
++        self.deals = {}       # deal id -> its attributes (primary = entId of the Initial it turns)
++        self.seen = {}        # digest of (type, text) -> day it was last handled
++        self.refs = set()     # every message ref already taken in
++        self.open = {}        # ref -> mail taken in, not yet finished (in arrival order)
++        self.outbox = {}      # (deal, to, type) -> planned send {aid, amount, refs}
+         self.marks = {}       # primary entId -> "cancel" | "declined"
+-        self.renewing = set()
+-        self.closed = set()
+-        self.n = 0
++        self.recover = True   # the first day of this instance finishes what a stopped one began
++        self.since_cp = 0     # events folded since the last checkpoint
++        for ev in api.ledger_read(since="checkpoint"):   # rule 11: last checkpoint + the tail after it, send nothing
++            self.apply(ev)
++
++    # ---- the ledger (ADR-001): every state change is an event; apply() is the only writer of state ----
++    def log(self, typ, objects, **attrs):
++        self.apply(self.api.ledger_append({"type": typ, "objects": objects, "attrs": attrs}))
++
++    def state(self):   # everything apply() builds, as JSON: what a checkpoint holds
++        return {"deals": self.deals, "seen": self.seen, "refs": sorted(self.refs), "open": self.open,
++                "outbox": [[*k, v] for k, v in self.outbox.items()], "marks": self.marks}
++
++    def checkpoint(self):   # a fold of the ledger so far, written as one more event; nothing is rewritten
++        self.log("checkpoint", {}, state=self.state())
++
++    def apply(self, ev):
++        o, a = ev["objects"], ev["attrs"]
++        self.since_cp += 1
++        if ev["type"] == "checkpoint":
++            st = a["state"]
++            self.deals, self.seen, self.refs = st["deals"], st["seen"], set(st["refs"])
++            self.open, self.marks = st["open"], st["marks"]
++            self.outbox = {(d, to, typ): v for d, to, typ, v in st["outbox"]}
++            self.since_cp = 0
++        elif ev["type"] == "mail_in":
++            self.refs.add(o["ref"])
++            self.seen.update({} if a["dup"] else {a["key"]: ev["time"]})
++            self.open[o["ref"]] = a
++        elif ev["type"] == "mail_done":
++            self.open.pop(o["ref"], None)
++        elif ev["type"] == "send_planned":
++            self.outbox[(o["deal"], a["to"], a["type"])] = a
++        elif ev["type"] == "ent_marked" and self.marks.get(o["ent"]) != "cancel":   # a later "no" keeps a cancel
++            self.marks[o["ent"]] = a["mark"]
++        elif ev["type"] in ("deal_opened", "deal_updated"):
++            self.deals.setdefault(o["deal"], {"id": o["deal"]}).update(a)
++            if a.get("kind") == "cancel":                 # opening a cancel deal marks its Ent, in one event
++                self.marks[o["ent"]] = "cancel"
++
++    def set(self, deal, **attrs):
++        self.log("deal_updated", {"deal": deal["id"]}, **attrs)
++
++    def ent(self, ent_id):
++        return next((e for e in self.api.ent_store() if e["entId"] == ent_id), None)
++
++    def issue(self, doc):   # exactly once: the entId is fixed by what caused it, so a replay finds it stored
++        return doc["entId"] if self.ent(doc["entId"]) else self.api.issue_ent(doc)
++
++    def by_src(self, ref):  # the deal a mail already opened (a replayed mail opens nothing new)
++        return next((d for d in self.deals.values() if d.get("src") == ref), None)
+ 
+     # ---- small helpers ---------------------------------------------------------
+     def get(self, doc, key):
+@@ -41,20 +99,21 @@
+             return kv(doc["text"]).get(key)
+         return self.api.ask_human("question", {"ref": doc["ref"], "field": key})
+ 
+-    def new_id(self, *parts):
+-        self.n += 1
+-        return "ACSW-" + hashlib.sha1("|".join(map(str, parts + (self.n,))).encode()).hexdigest()[:12]
+-
+-    def primary(self, holder, product):
+-        for e in reversed(self.api.ent_store()):
+-            if e["entType"] == "Initial" and e["holder"] == holder and e["entMeta"]["product"] == product:
+-                return e
+-        return None
++    def new_id(self, *parts):   # parts name the cause (a unique mail ref), so a replay gets the same id
++        return "ACSW-" + hashlib.sha1("|".join(map(str, parts)).encode()).hexdigest()[:12]
+ 
+-    def supp(self, prim, ent_type, sub, qty, holder=None, entitled=None, meta=None, right=None, refs=()):
++    def primary(self, holder, product, received=False):   # its own Initial before (received) one it got seats on,
++        store = self.api.ent_store()                        # an Ent in life before a closed one, then the newest
++        got = {e["linkedToPrimaryEntId"] for e in store if received and e["entType"] == "TransferReceived"
++               and e["holder"] == holder}
++        found = [e for e in reversed(store) if e["entType"] == "Initial" and e["entMeta"]["product"] == product
++                 and (e["holder"] == holder or e["entId"] in got)]
++        return min(found, key=lambda e: (e["holder"] != holder, self.closed(e)), default=None)
++
++    def supp(self, prim, ent_type, sub, qty, key, holder=None, entitled=None, meta=None, right=None, refs=()):
+         pm = prim["entMeta"]
+-        doc = {"entId": self.new_id(prim["entId"], ent_type, sub), "entType": ent_type, "supplementalEntType": sub,
+-               "linkedToPrimaryEntId": prim["entId"], "holder": holder or prim["holder"],
++        doc = {"entId": self.new_id(prim["entId"], ent_type, sub, key), "entType": ent_type,
++               "supplementalEntType": sub, "linkedToPrimaryEntId": prim["entId"], "holder": holder or prim["holder"],
+                "entities": [dict(ACSW)] + ([{"name": entitled[0], "regid": entitled[1], "role": "entitledEntity"}]
+                                            if entitled else []),
+                "entMeta": {"entitlementType": "License", "product": pm["product"], "quantity": qty,
+@@ -64,11 +123,11 @@
+             doc["entMeta"]["meta"] = meta
+         if right:
+             doc["entMeta"]["right"] = right
+-        return self.api.issue_ent(doc)
++        return self.issue(doc)
+ 
+     # ---- approvals and sends -------------------------------------------------------
+     def approve(self, deal, sends):
+-        for _ in range(2):
++        for _ in range(2):   # an approval a stopped instance got but never logged is asked again: a touch, never a send
+             r = self.api.ask_human("approve", {"deal": deal["id"], "sends": sends}) or {}
+             if r.get("approved"):
+                 return r["approval_id"], sends
+@@ -77,7 +136,11 @@
+         return None, sends
+ 
+     def send(self, deal, to, typ, amount=None, refs=()):
+-        key = (to, typ)
++        if (deal["id"], to, typ) in self.outbox:          # planned before: it went out, or recovery sent it
++            if refs and list(refs) != self.outbox[(deal["id"], to, typ)]["refs"]:   # a new mail asks again: lands
++                self.api.record("already_sent", {"to": to, "type": typ}, refs)
++            return
++        key = f"{to}/{typ}"
+         aid = deal.get("mandate", {}).get(key) if FLAGS["mandate"] else None
+         if aid and amount is not None and abs(deal["mandate_amount"][key] - amount) > 0.005 \
+                 and not FLAGS["skip_reapproval"]:
+@@ -85,13 +148,19 @@
+         if aid is None:
+             aid, sends = self.approve(deal, [{"to": to, "type": typ, "amount": amount}])
+             amount = sends[0]["amount"]
++        if aid is None:                                   # rule 6: no approval, no send
++            self.api.record("send_not_approved", {"to": to, "type": typ}, refs)
++            return
++        self.log("send_planned", {"deal": deal["id"]}, to=to, type=typ, amount=amount, aid=aid, refs=list(refs))
+         self.api.send(to, typ, {"deal": deal["id"], "amount": amount, "refs": list(refs)}, aid)
+ 
+     # ---- the tube ------------------------------------------------------------------
+     def start_deal(self, kind, holder, product, seats, start, end, refs, primary=None, admin=None):
++        deal = refs and self.by_src(refs[0])
++        if deal:
++            return self.send(deal, "supplier", "quote_request", None, refs)
+         deal = dict(id=f"D{len(self.deals) + 1}", kind=kind, holder=holder, product=product, seats=seats,
+-                    start=start, end=end, primary=primary, admin=admin)
+-        self.deals[deal["id"]] = deal
++                    start=start, end=end, primary=primary, admin=admin, src=refs[0] if refs else None)
+         if FLAGS["use_wall"]:
+             w = self.api.supplier_wall()[product]
+             deal["sell"], deal["buy"] = round(w["sell_per_seat"] * seats, 2), round(w["buy_per_seat"] * seats, 2)
+@@ -105,26 +174,31 @@
+                      {"to": "customer", "type": "delivery", "amount": None}]
+             aid, sends = self.approve(deal, sends)
+             deal["sell"], deal["buy"] = sends[1]["amount"], sends[2]["amount"]
+-            deal["mandate"] = {(s["to"], s["type"]): aid for s in sends}
+-            deal["mandate_amount"] = {(s["to"], s["type"]): s["amount"] for s in sends}
++            deal["mandate"] = {f"{s['to']}/{s['type']}": aid for s in sends}
++            deal["mandate_amount"] = {f"{s['to']}/{s['type']}": s["amount"] for s in sends}
++        deal = self.open_deal(deal)
+         self.send(deal, "supplier", "quote_request", None, refs)
+ 
++    def open_deal(self, deal):
++        self.log("deal_opened", {"deal": deal["id"], "ent": deal["primary"]}, **deal)
++        return self.deals[deal["id"]]
++
+     def in_life(self, deal, refs):
+         if deal["kind"] == "renewal":
+             new_end = str(dt.date.fromisoformat(deal["start"]) + dt.timedelta(days=364))
+-            self.supp(deal["primary"], "Supplemental", EXT + "Renewal", 0,
++            self.supp(self.ent(deal["primary"]), "Supplemental", EXT + "Renewal", 0, refs[0],
+                       right={"rightName": "Subscription Use Right", "limitStart": deal["start"], "limitEnd": new_end},
+                       meta={"customerPO": deal.get("po"), "orderNumber": deal.get("order")}, refs=refs)
+             return
+         se = deal.get("supplier_ent")
+         if se and FLAGS["consume_supplier_ent"]:
+-            self.api.issue_ent(dict(se, refs=refs))
+-            self.supp(se, "Supplemental", "InfoAdded", 0,
++            self.issue(dict(se, refs=refs))
++            self.supp(se, "Supplemental", "InfoAdded", 0, refs[0], refs=refs,   # a re-sent Initial: this lands it
+                       meta={"customerPO": deal.get("po"), "orderNumber": deal.get("order"), "reseller": ACSW["regid"]})
+             return
+         w = self.api.supplier_wall()[deal["product"]]
+-        self.api.issue_ent({
+-            "entId": self.new_id(deal["id"]), "entType": "Initial", "supplementalEntType": None,
++        self.issue({
++            "entId": self.new_id(deal["id"], refs[0]), "entType": "Initial", "supplementalEntType": None,
+             "linkedToPrimaryEntId": None, "holder": deal["holder"][1],
+             "entities": [{"name": w["supplier"], "regid": w["supplier_regid"], "role": "softwareCreator"}, dict(ACSW),
+                          {"name": deal["holder"][0], "regid": deal["holder"][1], "role": "entitledEntity"}],
+@@ -138,95 +212,192 @@
+             "refs": refs})
+ 
+     def finish_notice(self, deal, refs):
+-        prim, f = deal["primary"], deal["fields"]
+-        if deal["kind"] == "transfer":
++        prim, f = self.ent(deal["primary"]), deal["fields"]
++        if deal["kind"] == "transfer" and self.closed(prim):   # acked after the Ent ended: nothing left to move
++            self.api.record("transfer_after_term_end", {}, refs)
++        elif deal["kind"] == "transfer":
+             q = int(f["Quantity"])
+-            self.supp(prim, "Supplemental", None, -q, refs=refs)
+-            self.supp(prim, "TransferReceived", None, q, holder=f["To regid"], entitled=(f["To"], f["To regid"]))
++            self.supp(prim, "Supplemental", None, -q, refs[0], holder=f["Customer regid"], refs=refs)
++            self.supp(prim, "TransferReceived", None, q, refs[0], holder=f["To regid"],
++                      entitled=(f["To"], f["To regid"]))
+         elif deal["kind"] == "contact_change":
+-            self.supp(prim, "Supplemental", "InfoAdded", 0, meta={"adminContact": f["Value"]}, refs=refs)
++            self.supp(prim, "Supplemental", "InfoAdded", 0, refs[0], meta={"adminContact": f["Value"]}, refs=refs)
+         elif deal["kind"] == "cancel":
+             if FLAGS["self_maintain"]:
+                 self.api.record("cancel_confirmed", {}, refs)  # ends at term, done by maintain()
+             else:
+                 bal = self.balance(prim)
+-                self.supp(prim, "Supplemental", EXT + "Terminated", -bal, refs=refs)
++                self.supp(prim, "Supplemental", EXT + "Terminated", -bal, refs[0], refs=refs)
+ 
+-    def balance(self, prim):
+-        store = self.api.ent_store()
+-        return prim["entMeta"]["quantity"] + sum(e["entMeta"]["quantity"] for e in store
+-                                                 if e.get("linkedToPrimaryEntId") == prim["entId"]
+-                                                 and e["holder"] == prim["holder"])
++    def balance(self, prim, holder=None):   # rule 5: a holder's seats on an Ent = the sum of its records there
++        h = holder or prim["holder"]
++        return (prim["entMeta"]["quantity"] if prim["holder"] == h else 0) + sum(
++            e["entMeta"]["quantity"] for e in self.api.ent_store()
++            if e.get("linkedToPrimaryEntId") == prim["entId"] and e["holder"] == h)
++
++    def free(self, prim, h):   # rule 5: h's unallocated seats, less seats h promised in a transfer whose notice is out
++        given = sum(e["entMeta"]["quantity"] for e in self.api.ent_store() if e["entType"] == "AllocationReceived"
++                    and e.get("linkedToPrimaryEntId") == prim["entId"] and e["holder"] == h)
++        return self.balance(prim, h) - given - sum(int(d["fields"]["Quantity"]) for d in self.deals.values() if
++                                                   d["kind"] == "transfer" and d["primary"] == prim["entId"]
++                                                   and d["fields"]["Customer regid"] == h and not d.get("done"))
++
++    def closed(self, prim):  # rule 2: an Ent is in life to its term end, even after a "no" or a cancel
++        return any(e.get("linkedToPrimaryEntId") == prim["entId"] and e.get("supplementalEntType") in
++                   (EXT + "Terminated", EXT + "Lapsed") for e in self.api.ent_store())
++
++    def ordered(self, deal):  # both POs are out: the term is bought on both sides, a later "no" stops the next one
++        return (deal["id"], "supplier", "supplier_po") in self.outbox
++
++    def refuse(self, prim, h, q):  # rule 5: no such Ent, closed, not a positive count, or more than h's free seats
++        return not prim or self.closed(prim) or q < 1 or self.free(prim, h) < q
+ 
+     # ---- every day -------------------------------------------------------------------
+     def on_tick(self):
+-        for doc in self.api.inbox():
+-            self.handle(doc)
++        if self.recover:      # rule 11: finish a stopped instance's half-done step, each effect exactly once
++            self.recover = False
++            for (deal, to, typ), s in self.outbox.items():
++                if not self.api.went_out(s["aid"], to, typ, deal):
++                    self.api.send(to, typ, {"deal": deal, "amount": s["amount"], "refs": s["refs"]}, s["aid"])
++            for d in list(self.deals.values()):  # a renewal a stopped instance opened but had not yet sent out
++                if d["kind"] == "renewal" and not self.marks.get(d["primary"]) and \
++                        not any(k[0] == d["id"] for k in self.outbox):
++                    self.send(d, "supplier", "quote_request")
++            for doc in self.api.unanswered():     # mail a stopped instance took from inbox() but never logged
++                if doc["ref"] not in self.refs:
++                    self.take(doc)
++        for doc in self.api.inbox():          # the whole batch lands in the ledger before any of it is acted on
++            self.take(doc)
++        for mail in list(self.open.values()):
++            self.handle(mail["doc"], mail["dup"])
+         if FLAGS["self_maintain"]:
+             self.maintain()
++        if self.since_cp >= CHECKPOINT_EVERY:
++            self.checkpoint()
++
++    def take(self, doc):
++        key = hashlib.sha1(f"{doc['type']}|{doc.get('text')}".encode()).hexdigest()[:12]   # same mail, new ref
++        last = self.seen.get(key)
++        dup = doc["ref"] in self.refs or last is not None and \
++            (self.api.today - dt.date.fromisoformat(last)).days <= DUP_DAYS
++        self.log("mail_in", {"ref": doc["ref"]}, key=key, doc=doc, dup=dup)
++
++    def handle(self, doc, dup):
++        if dup:
++            self.api.record("duplicate_ignored", {}, [doc["ref"]])
++        else:
++            try:
++                self.route(doc)
++            except (ValueError, TypeError, KeyError) as exc:       # rule 10: an unreadable mail still lands
++                self.api.record("unreadable_mail", {"error": repr(exc)}, [doc["ref"]])
++        self.log("mail_done", {"ref": doc["ref"]})
+ 
+-    def handle(self, doc):
++    def route(self, doc):   # every step here is safe to run again on the same mail (keyed by its ref)
+         t, ref = doc["type"], doc["ref"]
+         if t == "request":
+             g = lambda k: self.get(doc, k)
+-            self.start_deal("new", (g("Customer"), g("Customer regid")), g("Product"), int(g("Seats")),
++            seats = int(g("Seats"))
++            if seats < 1:                                       # rule 5: nobody buys zero or minus seats
++                raise ValueError(f"seats {seats}")
++            if dt.date.fromisoformat(g("Start")) > dt.date.fromisoformat(g("End")):   # rule 1: a real term, or none
++                raise ValueError("term ends before it starts")
++            self.start_deal("new", (g("Customer"), g("Customer regid")), g("Product"), seats,
+                             g("Start"), g("End"), [ref], admin=g("Admin"))
+-        elif t in ("supplier_quote", "customer_po", "order_accepted", "keys", "delivery_confirmed", "notice_ack"):
+-            deal = self.deals[str(self.get(doc, "Deal"))]
++        elif t in ANSWERS:
++            deal = self.deals.get(str(self.get(doc, "Deal")))
++            if deal is None:                                          # mail for a deal we never opened
++                self.api.record("unknown_deal", {}, [ref])
++                return
++            if deal.get("done") not in (None, ref):                  # deal already delivered and recorded
++                self.api.record("mail_on_closed_deal", {}, [ref])
++                return
++            if deal["kind"] == "renewal" and self.marks.get(deal["primary"]) and not self.ordered(deal):
++                self.api.record("renewal_stopped_by_no", {}, [ref])   # the "no" came while it was being quoted
++                return
++            if (deal["id"],) + ANSWERS[t] not in self.outbox:          # answers nothing ACSW sent on this deal
++                self.api.record("reply_to_nothing_sent", {}, [ref])
++                return
++            if t != "supplier_quote" and deal.get("by_" + t, ref) != ref:   # a second, different answer: lands only
++                self.api.record("answer_already_taken", {}, [ref])
++                return
+             if t == "supplier_quote":
+-                deal["buy"] = float(self.get(doc, "Quote total"))
++                quoted = deal.get("quoted", ref) != ref
++                self.set(deal, buy=float(self.get(doc, "Quote total")), quoted=deal.get("quoted", ref))
++                if quoted:                                               # revision: new buy price, sell unchanged
++                    self.api.record("supplier_quote_revised", {"buy": deal["buy"]}, [ref])
++                    return
+                 self.send(deal, "customer", "quote", deal["sell"], [ref])
+             elif t == "customer_po":
+-                deal["po"] = self.get(doc, "PO")
++                self.set(deal, po=self.get(doc, "PO"), by_customer_po=ref)
+                 self.send(deal, "supplier", "supplier_po", deal["buy"], [ref])
+             elif t == "order_accepted":
+-                deal["order"] = self.get(doc, "Order")
++                self.set(deal, order=self.get(doc, "Order"), by_order_accepted=ref)
+                 self.api.record("order_accepted", {}, [ref])
+             elif t == "keys":
+-                deal["keys"] = self.get(doc, "Keys")
+-                deal["supplier_ent"] = doc.get("attach")
++                self.set(deal, keys=self.get(doc, "Keys"), supplier_ent=doc.get("attach"), by_keys=ref)
+                 self.send(deal, "customer", "delivery", None, [ref])
+             elif t == "delivery_confirmed":
++                self.set(deal, done=ref)         # state first; the ENT's id is fixed, so a replay finds it
+                 self.in_life(deal, [ref])
+             else:
++                self.set(deal, done=ref)
+                 self.finish_notice(deal, [ref])
+         elif t == "allocation":
+             g = lambda k: self.get(doc, k)
+-            prim, q = self.primary(g("Customer regid"), g("Product")), int(g("Quantity"))
+-            self.supp(prim, "Supplemental", "AllocationSent", -q, refs=[ref])
+-            self.supp(prim, "AllocationReceived", None, q, entitled=(g("To"), prim["holder"]))
++            h = g("Customer regid")
++            prim, q = self.primary(h, g("Product"), received=True), int(g("Quantity"))
++            begun = prim and self.ent(self.new_id(prim["entId"], "Supplemental", "AllocationSent", ref))  # replay
++            if not begun and self.refuse(prim, h, q):
++                self.api.record("allocation_refused", {}, [ref])
++                return
++            self.supp(prim, "Supplemental", "AllocationSent", -q, ref, holder=h, refs=[ref])
++            self.supp(prim, "AllocationReceived", None, q, ref, holder=h, entitled=(g("To"), h))
+         elif t in ("transfer", "contact_change", "cancel"):
+             fields = kv(doc["text"]) if FLAGS["parse_self"] else \
+                 {k: self.get(doc, k) for k in ("Customer regid", "Product", "Quantity", "To", "To regid", "Value")}
+-            prim = self.primary(fields["Customer regid"], fields["Product"])
+-            if t == "cancel":
+-                self.marks[prim["entId"]] = "cancel"
+-            deal = dict(id=f"D{len(self.deals) + 1}", kind=t, primary=prim, fields=fields)
+-            self.deals[deal["id"]] = deal
++            prim = self.primary(fields["Customer regid"], fields["Product"], received=t == "transfer")
++            if self.by_src(ref):                               # replayed: the deal is open, its notice planned
++                return self.send(self.by_src(ref), "supplier", "notice", None, [ref])
++            if not prim:                                       # no such Ent: lands, changes nothing
++                self.api.record("no_such_ent", {}, [ref])
++                return
++            if t == "cancel" and self.marks.get(prim["entId"]) == "cancel":   # cancelled already: nothing new
++                self.api.record("cancel_already_received", {}, [ref])
++                return
++            if t == "transfer" and self.refuse(prim, fields["Customer regid"], int(fields["Quantity"])):
++                self.api.record("transfer_refused", {}, [ref])
++                return
++            deal = self.open_deal(dict(id=f"D{len(self.deals) + 1}", kind=t, primary=prim["entId"], fields=fields,
++                                       src=ref))
+             self.send(deal, "supplier", "notice", None, [ref])
+         elif t == "no_renewal":
+             prim = self.primary(self.get(doc, "Customer regid"), self.get(doc, "Product"))
+-            self.marks[prim["entId"]] = "declined"
++            if prim:
++                self.log("ent_marked", {"ent": prim["entId"], "ref": ref}, mark="declined")
+             self.api.record("renewal_declined", {}, [ref])
+         elif t == "pricelist" and FLAGS["record_strays"]:
+             self.api.record("supplier_wall_update", {"supplier": self.get(doc, "Supplier")}, [ref])
++        else:                                                   # rule 10: nothing leaks
++            self.api.record("unrecognised_mail", {}, [ref])
+ 
+     def maintain(self):
+         today = self.api.today
+         store = self.api.ent_store()
++        closed = {e["linkedToPrimaryEntId"] for e in store
++                  if e.get("supplementalEntType") in (EXT + "Terminated", EXT + "Lapsed")}
++        renewing = {d["primary"]: self.ordered(d) for d in self.deals.values() if d["kind"] == "renewal"
++                    and not d.get("done")}
+         for p in [e for e in store if e["entType"] == "Initial"]:
+-            if p["entId"] in self.closed:
++            if p["entId"] in closed:
+                 continue
+             ends = [p["entMeta"]["right"]["limitEnd"]] + [e["entMeta"]["right"]["limitEnd"] for e in store
+                     if e.get("linkedToPrimaryEntId") == p["entId"] and e.get("supplementalEntType") == EXT + "Renewal"]
+             end = dt.date.fromisoformat(max(ends))
+             mark = self.marks.get(p["entId"])
+-            if today > end:
++            if today > end and (mark and not renewing.get(p["entId"]) or p["entId"] not in renewing):   # rule 2
+                 sub = EXT + "Terminated" if mark == "cancel" else EXT + "Lapsed"
+-                self.supp(p, "Supplemental", sub, -self.balance(p))
+-                self.closed.add(p["entId"])
+-            elif mark is None and p["entId"] not in self.renewing and today >= end - dt.timedelta(days=LEAD_DAYS):
+-                self.renewing.add(p["entId"])
++                self.supp(p, "Supplemental", sub, -self.balance(p), None)
++            elif mark is None and p["entId"] not in renewing and today >= end - dt.timedelta(days=LEAD_DAYS):
+                 ent = next(e for e in p["entities"] if "entitledEntity" in e["role"])
+                 self.start_deal("renewal", (ent["name"], ent["regid"]), p["entMeta"]["product"], self.balance(p),
+-                                str(end + dt.timedelta(days=1)), None, [], primary=p)
++                                str(end + dt.timedelta(days=1)), None, [], primary=p["entId"])
