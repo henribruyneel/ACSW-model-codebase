@@ -1,0 +1,86 @@
+--- a/machine.py
++++ b/machine.py
+@@ -18,6 +18,7 @@
+     record_strays=True,          # every supplier mail lands somewhere, even without a deal
+ )
+ LEAD_DAYS = 90
++DUP_DAYS = 7          # same mail within a week = a duplicate (owner question)
+ EXT = "x-acsw:"
+ ACSW = {"name": "Academic Software", "regid": "academicsoftware.example", "role": "entCreator"}
+ 
+@@ -30,6 +31,7 @@
+     def __init__(self, api):
+         self.api = api
+         self.deals = {}
++        self.seen = {}        # (type, text) -> day it was last handled
+         self.marks = {}       # primary entId -> "cancel" | "declined"
+         self.renewing = set()
+         self.closed = set()
+@@ -115,6 +117,7 @@
+             self.supp(deal["primary"], "Supplemental", EXT + "Renewal", 0,
+                       right={"rightName": "Subscription Use Right", "limitStart": deal["start"], "limitEnd": new_end},
+                       meta={"customerPO": deal.get("po"), "orderNumber": deal.get("order")}, refs=refs)
++            self.renewing.discard(deal["primary"]["entId"])   # next turn may open
+             return
+         se = deal.get("supplier_ent")
+         if se and FLAGS["consume_supplier_ent"]:
+@@ -167,14 +170,33 @@
+ 
+     def handle(self, doc):
+         t, ref = doc["type"], doc["ref"]
++        key = (t, doc.get("text"))                       # same mail again (new ref, same content)
++        last = self.seen.get(key)
++        if last is not None and (self.api.today - last).days <= DUP_DAYS:
++            self.api.record("duplicate_ignored", {}, [ref])
++            return
++        self.seen[key] = self.api.today
+         if t == "request":
+             g = lambda k: self.get(doc, k)
+             self.start_deal("new", (g("Customer"), g("Customer regid")), g("Product"), int(g("Seats")),
+                             g("Start"), g("End"), [ref], admin=g("Admin"))
+         elif t in ("supplier_quote", "customer_po", "order_accepted", "keys", "delivery_confirmed", "notice_ack"):
+-            deal = self.deals[str(self.get(doc, "Deal"))]
++            deal = self.deals.get(str(self.get(doc, "Deal")))
++            if deal is None:                                          # mail for a deal we never opened
++                self.api.record("unknown_deal", {}, [ref])
++                return
++            if deal.get("done"):                                     # deal already delivered and recorded
++                self.api.record("mail_on_closed_deal", {}, [ref])
++                return
++            if deal["kind"] == "renewal" and self.marks.get(deal["primary"]["entId"]):
++                self.api.record("renewal_stopped_by_no", {}, [ref])   # the institution said no
++                return
+             if t == "supplier_quote":
+                 deal["buy"] = float(self.get(doc, "Quote total"))
++                if deal.get("quoted"):                                   # revision: new buy price, sell unchanged
++                    self.api.record("supplier_quote_revised", {"buy": deal["buy"]}, [ref])
++                    return
++                deal["quoted"] = True
+                 self.send(deal, "customer", "quote", deal["sell"], [ref])
+             elif t == "customer_po":
+                 deal["po"] = self.get(doc, "PO")
+@@ -188,17 +210,24 @@
+                 self.send(deal, "customer", "delivery", None, [ref])
+             elif t == "delivery_confirmed":
+                 self.in_life(deal, [ref])
++                deal["done"] = True
+             else:
+                 self.finish_notice(deal, [ref])
+         elif t == "allocation":
+             g = lambda k: self.get(doc, k)
+             prim, q = self.primary(g("Customer regid"), g("Product")), int(g("Quantity"))
++            if self.marks.get(prim["entId"]) or self.balance(prim) < q:   # closed Ent or too few seats
++                self.api.record("allocation_refused", {}, [ref])
++                return
+             self.supp(prim, "Supplemental", "AllocationSent", -q, refs=[ref])
+             self.supp(prim, "AllocationReceived", None, q, entitled=(g("To"), prim["holder"]))
+         elif t in ("transfer", "contact_change", "cancel"):
+             fields = kv(doc["text"]) if FLAGS["parse_self"] else \
+                 {k: self.get(doc, k) for k in ("Customer regid", "Product", "Quantity", "To", "To regid", "Value")}
+             prim = self.primary(fields["Customer regid"], fields["Product"])
++            if t == "transfer" and (self.marks.get(prim["entId"]) or self.balance(prim) < int(fields["Quantity"])):
++                self.api.record("transfer_refused", {}, [ref])   # closed Ent or too few seats
++                return
+             if t == "cancel":
+                 self.marks[prim["entId"]] = "cancel"
+             deal = dict(id=f"D{len(self.deals) + 1}", kind=t, primary=prim, fields=fields)
