@@ -1,0 +1,366 @@
+--- a/machine.py
++++ b/machine.py
+@@ -6,6 +6,8 @@
+ """
+ import datetime as dt
+ import hashlib
++import json
++import os
+ 
+ # Each experiment changes one thing. Small mutations, keep or discard.
+ FLAGS = dict(
+@@ -18,8 +20,15 @@
+     record_strays=True,          # every supplier mail lands somewhere, even without a deal
+ )
+ LEAD_DAYS = 90
++DUP_DAYS = 7          # same mail within a week = a duplicate (owner question)
+ EXT = "x-acsw:"
++CLOSERS = (EXT + "Lapsed", EXT + "Terminated")
+ ACSW = {"name": "Academic Software", "regid": "academicsoftware.example", "role": "entCreator"}
++STATE = ("deals", "seen", "marks", "renewing", "closed", "n", "pending", "refs", "done")   # all working state
++SETS = ("renewing", "closed", "refs", "done")
++AFTER = {"supplier_quote": "supplier/quote_request", "customer_po": "customer/quote", "order_accepted":
++         "supplier/supplier_po", "keys": "supplier/supplier_po", "delivery_confirmed": "customer/delivery",
++         "notice_ack": "supplier/notice"}  # deal mail is acted on only after the send it answers went out
+ 
+ 
+ def kv(text):
+@@ -30,10 +39,66 @@
+     def __init__(self, api):
+         self.api = api
+         self.deals = {}
++        self.seen = {}        # "type|text" -> day (ISO) it was last handled
+         self.marks = {}       # primary entId -> "cancel" | "declined"
+         self.renewing = set()
+         self.closed = set()
+         self.n = 0
++        self.pending = []     # mail taken from the inbox, not yet handled (write-ahead)
++        self.refs = set()     # refs of every mail handled: the same event twice is handled once
++        self.done = set()     # "deal/to/type" of every send begun: a send is never made twice
++        run = getattr(self.api, "run_id", None)
++        self.ledger = run and f"acsw-ledger-{run}.jsonl"   # cwd, one file per run the World names
++        self.last, self.read_bytes, self.cut, self.resume = None, 0, None, False
++        if self.ledger and os.path.exists(self.ledger):
++            self.load()
++
++    # ---- the ledger: append-only JSONL in the cwd -------------------------------------
++    # state line {"day", "m", "state"}: all working state after a finished step, m = ENT records it saw;
++    # send line {"sent": key}: written BEFORE that send goes out (write-ahead intent).
++    def write(self, obj):
++        if self.ledger:
++            with open(self.ledger, "a") as f:      # each line STARTS with a newline: a torn tail stays apart
++                f.write("\n" + json.dumps(obj, default=sorted, sort_keys=True))
++
++    def save(self):
++        line = {"day": str(self.api.today), "m": len(self.store()), "state": {k: getattr(self, k) for k in STATE}}
++        text = json.dumps(dict(line, day=None), default=sorted, sort_keys=True)
++        if text != self.last:
++            self.write(line)
++            self.last = text
++
++    def load(self):                                 # restart: read backwards to the last whole state line only
++        sent, went = set(), set()
++        with open(self.ledger, "rb") as f:
++            pos, buf = f.seek(0, 2), b""
++            while pos:
++                step = min(1024, pos)
++                pos -= step
++                f.seek(pos)
++                buf = f.read(step) + buf
++                self.read_bytes += step
++                lines = buf.split(b"\n")
++                buf = lines[0] if pos else b""      # first piece may be cut by the block edge: keep it
++                for line in reversed(lines[1:] if pos else lines):
++                    try:
++                        rec = json.loads(line)
++                    except ValueError:
++                        continue                    # torn tail of a dead instance
++                    if "sent" in rec:                # intent: done only if the World's sent folder has it
++                        sent.add(rec["sent"])
++                        deal, to, typ = rec["sent"].split("/")
++                        if getattr(self.api, "sent_out", lambda *a: True)(rec.get("aid"), to, typ, deal):
++                            went.add(rec["sent"])
++                        continue
++                    for k in STATE:
++                        v = rec["state"][k]
++                        setattr(self, k, set(v) if k in SETS else v)
++                    self.done |= went
++                    self.cut = rec["m"]             # replay the cut step on the store as it then was
++                    self.resume = bool(self.pending or sent or len(self.api.ent_store()) > self.cut)
++                    self.last = json.dumps(dict(rec, day=None), sort_keys=True)
++                    return
+ 
+     # ---- small helpers ---------------------------------------------------------
+     def get(self, doc, key):
+@@ -45,11 +110,28 @@
+         self.n += 1
+         return "ACSW-" + hashlib.sha1("|".join(map(str, parts + (self.n,))).encode()).hexdigest()[:12]
+ 
+-    def primary(self, holder, product):
+-        for e in reversed(self.api.ent_store()):
+-            if e["entType"] == "Initial" and e["holder"] == holder and e["entMeta"]["product"] == product:
+-                return e
+-        return None
++    def store(self):                                # the ENT store as the step being replayed saw it
++        return self.api.ent_store()[:self.cut]
++
++    def issue(self, doc):                           # an ENT already in the store is never written again
++        if any(e["entId"] == doc["entId"] for e in self.api.ent_store()):
++            self.api.record("already_recorded", {}, doc.get("refs", []))
++            return doc["entId"]
++        return self.api.issue_ent(doc)
++
++    def ended(self, p):                             # closed in this run, or by a Lapsed/Terminated already in the store
++        return p["entId"] in self.closed or any(e.get("linkedToPrimaryEntId") == p["entId"] and
++                                                e.get("supplementalEntType") in CLOSERS for e in self.store())
++
++    def primary(self, holder, product):             # the holder's Ent still in life, else its newest closed one
++        found = [e for e in self.store() if e["entType"] == "Initial" and e["holder"] == holder
++                 and e["entMeta"]["product"] == product]
++        return next((e for e in reversed(found) if not self.ended(e)), found[-1] if found else None)
++
++    def held(self, holder, product):                # the Initial a holder owns, or the one it received seats on
++        return self.primary(holder, product) or next((p for e in reversed(self.store()) if e["entType"] ==
++                "TransferReceived" and e["holder"] == holder and e["entMeta"]["product"] == product
++                for p in self.store() if p["entId"] == e["linkedToPrimaryEntId"]), None)
+ 
+     def supp(self, prim, ent_type, sub, qty, holder=None, entitled=None, meta=None, right=None, refs=()):
+         pm = prim["entMeta"]
+@@ -64,7 +146,7 @@
+             doc["entMeta"]["meta"] = meta
+         if right:
+             doc["entMeta"]["right"] = right
+-        return self.api.issue_ent(doc)
++        return self.issue(doc)
+ 
+     # ---- approvals and sends -------------------------------------------------------
+     def approve(self, deal, sends):
+@@ -77,7 +159,11 @@
+         return None, sends
+ 
+     def send(self, deal, to, typ, amount=None, refs=()):
+-        key = (to, typ)
++        key = f"{to}/{typ}"
++        once = f"{deal['id']}/{key}"
++        if once in self.done:                       # begun before a restart: never sent twice
++            self.api.record("already_sent", {}, list(refs))
++            return
+         aid = deal.get("mandate", {}).get(key) if FLAGS["mandate"] else None
+         if aid and amount is not None and abs(deal["mandate_amount"][key] - amount) > 0.005 \
+                 and not FLAGS["skip_reapproval"]:
+@@ -85,6 +171,11 @@
+         if aid is None:
+             aid, sends = self.approve(deal, [{"to": to, "type": typ, "amount": amount}])
+             amount = sends[0]["amount"]
++        if aid is None:                             # the owner said no: nothing goes out, the mail still lands
++            self.api.record("send_not_approved", {"send": once}, list(refs))
++            return
++        self.done.add(once)
++        self.write({"sent": once, "aid": aid})      # intent first; a restart asks the World if it went out
+         self.api.send(to, typ, {"deal": deal["id"], "amount": amount, "refs": list(refs)}, aid)
+ 
+     # ---- the tube ------------------------------------------------------------------
+@@ -105,8 +196,8 @@
+                      {"to": "customer", "type": "delivery", "amount": None}]
+             aid, sends = self.approve(deal, sends)
+             deal["sell"], deal["buy"] = sends[1]["amount"], sends[2]["amount"]
+-            deal["mandate"] = {(s["to"], s["type"]): aid for s in sends}
+-            deal["mandate_amount"] = {(s["to"], s["type"]): s["amount"] for s in sends}
++            deal["mandate"] = {f"{s['to']}/{s['type']}": aid for s in sends}
++            deal["mandate_amount"] = {f"{s['to']}/{s['type']}": s["amount"] for s in sends}
+         self.send(deal, "supplier", "quote_request", None, refs)
+ 
+     def in_life(self, deal, refs):
+@@ -115,15 +206,16 @@
+             self.supp(deal["primary"], "Supplemental", EXT + "Renewal", 0,
+                       right={"rightName": "Subscription Use Right", "limitStart": deal["start"], "limitEnd": new_end},
+                       meta={"customerPO": deal.get("po"), "orderNumber": deal.get("order")}, refs=refs)
++            self.renewing.discard(deal["primary"]["entId"])   # next turn may open
+             return
+         se = deal.get("supplier_ent")
+         if se and FLAGS["consume_supplier_ent"]:
+-            self.api.issue_ent(dict(se, refs=refs))
++            self.issue(dict(se, refs=refs))
+             self.supp(se, "Supplemental", "InfoAdded", 0,
+                       meta={"customerPO": deal.get("po"), "orderNumber": deal.get("order"), "reseller": ACSW["regid"]})
+             return
+         w = self.api.supplier_wall()[deal["product"]]
+-        self.api.issue_ent({
++        self.issue({
+             "entId": self.new_id(deal["id"]), "entType": "Initial", "supplementalEntType": None,
+             "linkedToPrimaryEntId": None, "holder": deal["holder"][1],
+             "entities": [{"name": w["supplier"], "regid": w["supplier_regid"], "role": "softwareCreator"}, dict(ACSW),
+@@ -141,7 +233,7 @@
+         prim, f = deal["primary"], deal["fields"]
+         if deal["kind"] == "transfer":
+             q = int(f["Quantity"])
+-            self.supp(prim, "Supplemental", None, -q, refs=refs)
++            self.supp(prim, "Supplemental", None, -q, holder=f["Customer regid"], refs=refs)
+             self.supp(prim, "TransferReceived", None, q, holder=f["To regid"], entitled=(f["To"], f["To regid"]))
+         elif deal["kind"] == "contact_change":
+             self.supp(prim, "Supplemental", "InfoAdded", 0, meta={"adminContact": f["Value"]}, refs=refs)
+@@ -152,32 +244,88 @@
+                 bal = self.balance(prim)
+                 self.supp(prim, "Supplemental", EXT + "Terminated", -bal, refs=refs)
+ 
++    def free(self, prim, q, holder=None):           # unallocated pool of a holder, less transfers in flight
++        holder = holder or prim["holder"]
++        pool = sum(e["entMeta"]["quantity"] for e in self.store() if prim["entId"] in (e["entId"],
++                   e.get("linkedToPrimaryEntId")) and e["holder"] == holder and e["entType"] != "AllocationReceived")
++        return q >= 1 and not self.ended(prim) and pool - self.flying(prim, holder) >= q  # a "no": in life to end
++
++    def flying(self, prim, holder):                 # a holder's seats in transfers asked, not yet acked
++        return sum(int(d["fields"]["Quantity"]) for d in self.deals.values() if d["kind"] == "transfer" and not
++                   d.get("done") and d["primary"]["entId"] == prim["entId"] and d["fields"]["Customer regid"] == holder)
++
++    def ordered(self, deal):                        # supplier PO out: the term is bought, a later "no" ends the NEXT turn
++        return deal["kind"] == "renewal" and f"{deal['id']}/supplier/supplier_po" in self.done
++
+     def balance(self, prim):
+-        store = self.api.ent_store()
++        store = self.store()
+         return prim["entMeta"]["quantity"] + sum(e["entMeta"]["quantity"] for e in store
+                                                  if e.get("linkedToPrimaryEntId") == prim["entId"]
+                                                  and e["holder"] == prim["holder"])
+ 
+     # ---- every day -------------------------------------------------------------------
+     def on_tick(self):
+-        for doc in self.api.inbox():
+-            self.handle(doc)
+-        if FLAGS["self_maintain"]:
++        if self.resume:                             # the old instance died mid-tick: finish its step first
++            self.resume = False
++            self.work(maintain=not self.pending)
++        self.pending += self.api.inbox()
++        self.save()                                 # write-ahead: mail taken is in the ledger before handling
++        self.work()
++
++    def work(self, maintain=True):
++        while self.pending:
++            try:
++                self.handle(self.pending[0])
++            except Exception as exc:                # a mail it cannot read still lands; it never blocks the queue
++                self.api.record("unreadable", {"error": repr(exc)}, [self.pending[0]["ref"]])
++            self.pending.pop(0)
++            self.cut = None
++            self.save()
++        if maintain and FLAGS["self_maintain"]:
+             self.maintain()
++        self.cut = None
++        self.save()
+ 
+     def handle(self, doc):
+         t, ref = doc["type"], doc["ref"]
++        if ref in self.refs:                             # the very same event again (redelivered)
++            self.api.record("duplicate_ignored", {}, [ref])
++            return
++        self.refs.add(ref)
++        key = f"{t}|{doc.get('text')}"                  # same mail again (new ref, same content)
++        last = self.seen.get(key)
++        if last is not None and (self.api.today - dt.date.fromisoformat(last)).days <= DUP_DAYS:
++            self.api.record("duplicate_ignored", {}, [ref])
++            return
++        self.seen[key] = str(self.api.today)
+         if t == "request":
+             g = lambda k: self.get(doc, k)
++            dt.date.fromisoformat(g("Start")), dt.date.fromisoformat(g("End"))   # not a real date: unreadable, nothing bought
+             self.start_deal("new", (g("Customer"), g("Customer regid")), g("Product"), int(g("Seats")),
+                             g("Start"), g("End"), [ref], admin=g("Admin"))
+         elif t in ("supplier_quote", "customer_po", "order_accepted", "keys", "delivery_confirmed", "notice_ack"):
+-            deal = self.deals[str(self.get(doc, "Deal"))]
++            deal = self.deals.get(str(self.get(doc, "Deal")))
++            if deal is None:                                          # mail for a deal we never opened
++                self.api.record("unknown_deal", {}, [ref])
++                return
++            if deal.get("done"):                                     # deal already delivered and recorded
++                self.api.record("mail_on_closed_deal", {}, [ref])
++                return
++            if deal["kind"] == "renewal" and self.marks.get(deal["primary"]["entId"]) and not self.ordered(deal):
++                self.api.record("renewal_stopped_by_no", {}, [ref])   # the institution said no
++                return
++            if f"{deal['id']}/{AFTER[t]}" not in self.done:            # answer to a send never made
++                self.api.record("out_of_turn", {"needs": AFTER[t]}, [ref])
++                return
+             if t == "supplier_quote":
+                 deal["buy"] = float(self.get(doc, "Quote total"))
++                if deal.get("quoted"):                                   # revision: new buy price, sell unchanged
++                    self.api.record("supplier_quote_revised", {"buy": deal["buy"]}, [ref])
++                    return
++                deal["quoted"] = True
+                 self.send(deal, "customer", "quote", deal["sell"], [ref])
+             elif t == "customer_po":
+-                deal["po"] = self.get(doc, "PO")
++                deal.setdefault("po", self.get(doc, "PO"))         # the first PO on our quote is the order
+                 self.send(deal, "supplier", "supplier_po", deal["buy"], [ref])
+             elif t == "order_accepted":
+                 deal["order"] = self.get(doc, "Order")
+@@ -188,17 +336,29 @@
+                 self.send(deal, "customer", "delivery", None, [ref])
+             elif t == "delivery_confirmed":
+                 self.in_life(deal, [ref])
++                deal["done"] = True
+             else:
+                 self.finish_notice(deal, [ref])
++                deal["done"] = True
+         elif t == "allocation":
+             g = lambda k: self.get(doc, k)
+-            prim, q = self.primary(g("Customer regid"), g("Product")), int(g("Quantity"))
+-            self.supp(prim, "Supplemental", "AllocationSent", -q, refs=[ref])
+-            self.supp(prim, "AllocationReceived", None, q, entitled=(g("To"), prim["holder"]))
++            who, q = g("Customer regid"), int(g("Quantity"))
++            prim = self.held(who, g("Product"))
++            if not prim or not self.free(prim, q, who):     # no Ent, closed Ent or too few seats in the pool
++                self.api.record("allocation_refused", {}, [ref])
++                return
++            self.supp(prim, "Supplemental", "AllocationSent", -q, holder=who, refs=[ref])
++            self.supp(prim, "AllocationReceived", None, q, holder=who, entitled=(g("To"), who))
+         elif t in ("transfer", "contact_change", "cancel"):
+             fields = kv(doc["text"]) if FLAGS["parse_self"] else \
+                 {k: self.get(doc, k) for k in ("Customer regid", "Product", "Quantity", "To", "To regid", "Value")}
+-            prim = self.primary(fields["Customer regid"], fields["Product"])
++            prim = (self.held if t == "transfer" else self.primary)(fields["Customer regid"], fields["Product"])
++            if not prim:                                       # an Ent that never existed
++                self.api.record(f"{t}_no_such_ent", {}, [ref])
++                return
++            if t == "transfer" and not self.free(prim, int(fields["Quantity"]), fields["Customer regid"]):
++                self.api.record("transfer_refused", {}, [ref])   # closed Ent or too few seats
++                return
+             if t == "cancel":
+                 self.marks[prim["entId"]] = "cancel"
+             deal = dict(id=f"D{len(self.deals) + 1}", kind=t, primary=prim, fields=fields)
+@@ -206,24 +366,32 @@
+             self.send(deal, "supplier", "notice", None, [ref])
+         elif t == "no_renewal":
+             prim = self.primary(self.get(doc, "Customer regid"), self.get(doc, "Product"))
++            if not prim:                                       # a "no" for an Ent that never existed
++                self.api.record("no_renewal_no_such_ent", {}, [ref])
++                return
+             self.marks[prim["entId"]] = "declined"
+             self.api.record("renewal_declined", {}, [ref])
+         elif t == "pricelist" and FLAGS["record_strays"]:
+             self.api.record("supplier_wall_update", {"supplier": self.get(doc, "Supplier")}, [ref])
++        else:                                       # any other mail still lands somewhere (rule 10)
++            self.api.record("unrouted", {"type": t}, [ref])
+ 
+     def maintain(self):
+         today = self.api.today
+-        store = self.api.ent_store()
++        store = self.store()
+         for p in [e for e in store if e["entType"] == "Initial"]:
+-            if p["entId"] in self.closed:
++            if self.ended(p):
+                 continue
+             ends = [p["entMeta"]["right"]["limitEnd"]] + [e["entMeta"]["right"]["limitEnd"] for e in store
+                     if e.get("linkedToPrimaryEntId") == p["entId"] and e.get("supplementalEntType") == EXT + "Renewal"]
+             end = dt.date.fromisoformat(max(ends))
+             mark = self.marks.get(p["entId"])
++            if today > end and p["entId"] in self.renewing and (mark is None or any(self.ordered(d) and not d.get("done")
++                    and d["primary"]["entId"] == p["entId"] for d in self.deals.values())):
++                continue                            # renewal in flight and no "no", or ordered before the "no"
+             if today > end:
+                 sub = EXT + "Terminated" if mark == "cancel" else EXT + "Lapsed"
+-                self.supp(p, "Supplemental", sub, -self.balance(p))
++                self.supp(p, "Supplemental", sub, self.flying(p, p["holder"]) - self.balance(p))  # in-flight seats leave by their ack
+                 self.closed.add(p["entId"])
+             elif mark is None and p["entId"] not in self.renewing and today >= end - dt.timedelta(days=LEAD_DAYS):
+                 self.renewing.add(p["entId"])
