@@ -1,0 +1,21 @@
+--- a/prepare.py
++++ b/prepare.py
+@@ -154,6 +154,7 @@
+         self.approvals = {}
+         self.facts = {}
+         self.n = 0
++        self.run_id = __import__("uuid").uuid4().hex   # names this run: a machine keys its own ledger by it
+ 
+     # ---- the API the machine gets --------------------------------------
+     def inbox(self):
+@@ -205,6 +206,10 @@
+     def record(self, kind, data, refs):
+         self.acked.update(refs)
+ 
++    def sent_out(self, approval_id, to, doc_type, deal):   # read-only sent folder: did this send go out?
++        return any(it["used"] and (it["to"], it["type"], it["deal"]) == (to, doc_type, deal)
++                   for it in self.approvals.get(approval_id, []))
++
+     # ---- internals ---------------------------------------------------------
+     def _queue(self, delay, typ, frm, fields, attach=None):
+         d = msg(typ, frm, fields)

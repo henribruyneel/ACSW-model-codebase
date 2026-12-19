@@ -1,0 +1,54 @@
+--- a/prepare.py
++++ b/prepare.py
+@@ -13,6 +13,7 @@
+ import copy
+ import datetime as dt
+ import hashlib
++import json
+ import sys
+ import types
+ from pathlib import Path
+@@ -154,6 +155,7 @@
+         self.approvals = {}
+         self.facts = {}
+         self.n = 0
++        self._ledger = []         # ACSW's append-only event ledger (ADR-001): JSON lines, never rewritten
+ 
+     # ---- the API the machine gets --------------------------------------
+     def inbox(self):
+@@ -205,6 +207,35 @@
+     def record(self, kind, data, refs):
+         self.acked.update(refs)
+ 
++    def ledger_append(self, event):
++        """Append one OCEL-style event {type, objects, attrs}; the World stamps id, time and tick."""
++        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
++            raise ValueError("an event is a dict with a str type")
++        ev = dict(json.loads(json.dumps(event)), id=f"E{len(self._ledger) + 1}", time=str(self.today), tick=self.t)
++        self._ledger.append(json.dumps(ev, sort_keys=True, separators=(",", ":")))
++        return json.loads(self._ledger[-1])
++
++    def ledger_read(self):
++        """The whole ledger in order, as fresh copies: nothing a reader does can change what was written."""
++        return [json.loads(line) for line in self._ledger]
++
++    def unanswered(self):
++        """Mail handed out by inbox() that nothing has answered yet (the server's unflagged mail), read-only."""
++        unread = {d["ref"] for d in self._unread}
++        return [{k: v for k, v in copy.deepcopy(d).items() if k != "fields"} for d in self.delivered
++                if d["ref"] not in self.acked and d["ref"] not in unread]
++
++    def went_out(self, approval_id, to, doc_type, deal):
++        """The sent folder, read-only: did a send to/doc_type for this deal go out under this approval?"""
++        return any(it["used"] and (it["to"], it["type"], it["deal"]) == (to, doc_type, deal)
++                   for it in self.approvals.get(approval_id, []))
++
++    def approved(self, deal, sends):
++        """The owner's approvals, read-only: one given for exactly these sends on this deal, none of it used yet."""
++        want = [(s["to"], s["type"], s.get("amount"), deal) for s in sends]
++        return next((aid for aid, its in self.approvals.items() if not any(it["used"] for it in its)
++                     and [(it["to"], it["type"], it.get("amount"), it["deal"]) for it in its] == want), None)
++
+     # ---- internals ---------------------------------------------------------
+     def _queue(self, delay, typ, frm, fields, attach=None):
+         d = msg(typ, frm, fields)
